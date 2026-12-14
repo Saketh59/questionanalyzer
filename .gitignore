@@ -3,6 +3,16 @@
 .env.local
 *.key
 
+# Local Databases, Indexes & Temp Files
+qa.db
+*.db
+*.sqlite*
+faiss_index/
+faiss_index_*/
+tmp/
+uploads/
+*.log
+
 # Python
 venv/
 .venv/

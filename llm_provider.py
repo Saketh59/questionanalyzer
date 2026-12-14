@@ -26,7 +26,9 @@ T = TypeVar("T")
 DEFAULT_PROVIDER = "ollama"
 DEFAULT_OLLAMA_BASE_URL = "http://localhost:11434"
 DEFAULT_OLLAMA_MODELS = ("qwen2.5:7b", "qwen2.5:3b", "qwen2.5:1.5b", "qwen2.5:latest")
+DEFAULT_OLLAMA_EMBEDDING_MODEL = "nomic-embed-text"
 DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_EMBEDDING_MODEL = "gemini-embedding-001"
 SUPPORTED_PROVIDERS = ("ollama", "gemini")
 
 
@@ -109,13 +111,16 @@ def _parse_int(value: Optional[str], default: int, name: str) -> int:
 
 @dataclass(frozen=True)
 class LLMConfig:
-    """Validated runtime configuration for LLM providers."""
+    """Validated runtime configuration for LLM and embedding providers."""
 
     provider: str = DEFAULT_PROVIDER
+    embedding_provider: str = DEFAULT_PROVIDER
     ollama_base_url: str = DEFAULT_OLLAMA_BASE_URL
     ollama_model: Optional[str] = None
+    ollama_embedding_model: str = DEFAULT_OLLAMA_EMBEDDING_MODEL
     gemini_api_key: Optional[str] = None
     gemini_model: str = DEFAULT_GEMINI_MODEL
+    gemini_embedding_model: str = DEFAULT_GEMINI_EMBEDDING_MODEL
     fallback_to_ollama: bool = False
     timeout_seconds: float = 30.0
     max_retries: int = 2
@@ -127,6 +132,8 @@ class LLMConfig:
         provider_override: Optional[str] = None,
         model_override: Optional[str] = None,
         temperature_override: Optional[float] = None,
+        embedding_provider_override: Optional[str] = None,
+        embedding_model_override: Optional[str] = None,
     ) -> "LLMConfig":
         raw_provider = (
             provider_override
@@ -140,17 +147,50 @@ class LLMConfig:
                 provider=provider,
             )
 
+        raw_emb_provider = (
+            embedding_provider_override
+            if embedding_provider_override is not None
+            else os.environ.get("EMBEDDING_PROVIDER", provider)
+        )
+        embedding_provider = (raw_emb_provider or provider).strip().lower()
+        if embedding_provider not in SUPPORTED_PROVIDERS:
+            raise ConfigurationError(
+                f"Unsupported EMBEDDING_PROVIDER={embedding_provider!r}. Supported providers: {', '.join(SUPPORTED_PROVIDERS)}.",
+                provider=embedding_provider,
+            )
+
         ollama_base_url = (
             os.environ.get("OLLAMA_BASE_URL", DEFAULT_OLLAMA_BASE_URL).strip()
             or DEFAULT_OLLAMA_BASE_URL
         )
         env_ollama_model = os.environ.get("OLLAMA_MODEL", "").strip() or None
+        env_ollama_emb_model = (
+            os.environ.get("OLLAMA_EMBEDDING_MODEL", DEFAULT_OLLAMA_EMBEDDING_MODEL).strip()
+            or DEFAULT_OLLAMA_EMBEDDING_MODEL
+        )
         env_gemini_model = os.environ.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip()
         if not env_gemini_model:
             raise ConfigurationError("GEMINI_MODEL cannot be empty when configured.", provider="gemini")
+        env_gemini_emb_model = os.environ.get(
+            "GEMINI_EMBEDDING_MODEL", DEFAULT_GEMINI_EMBEDDING_MODEL
+        ).strip()
+        if not env_gemini_emb_model:
+            raise ConfigurationError(
+                "GEMINI_EMBEDDING_MODEL cannot be empty when configured.", provider="gemini"
+            )
 
         ollama_model = model_override if (provider == "ollama" and model_override) else env_ollama_model
         gemini_model = model_override if (provider == "gemini" and model_override) else env_gemini_model
+        ollama_embedding_model = (
+            embedding_model_override
+            if (embedding_provider == "ollama" and embedding_model_override)
+            else env_ollama_emb_model
+        )
+        gemini_embedding_model = (
+            embedding_model_override
+            if (embedding_provider == "gemini" and embedding_model_override)
+            else env_gemini_emb_model
+        )
 
         gemini_api_key = os.environ.get("GEMINI_API_KEY", "").strip() or None
 
@@ -167,10 +207,13 @@ class LLMConfig:
 
         return cls(
             provider=provider,
+            embedding_provider=embedding_provider,
             ollama_base_url=ollama_base_url,
             ollama_model=ollama_model,
+            ollama_embedding_model=ollama_embedding_model,
             gemini_api_key=gemini_api_key,
             gemini_model=gemini_model,
+            gemini_embedding_model=gemini_embedding_model,
             fallback_to_ollama=fallback_to_ollama,
             timeout_seconds=timeout_seconds,
             max_retries=max_retries,
@@ -386,10 +429,13 @@ def classify_provider_error(exc: Exception, provider: Optional[str] = None) -> L
 
 # Runtime cache & status tracking
 _PROVIDER_CACHE: Dict[tuple, BaseChatModel] = {}
+_EMBEDDINGS_CACHE: Dict[tuple, Any] = {}
 _RUNTIME_STATUS: Dict[str, Any] = {
     "configured_provider": DEFAULT_PROVIDER,
     "active_provider": DEFAULT_PROVIDER,
     "active_model": None,
+    "embedding_provider": DEFAULT_PROVIDER,
+    "embedding_model": DEFAULT_OLLAMA_EMBEDDING_MODEL,
     "fallback_enabled": False,
     "fallback_used": False,
     "fallback_reason": None,
@@ -400,15 +446,86 @@ _RUNTIME_STATUS: Dict[str, Any] = {
 def reset_provider_cache() -> None:
     """Clears cached provider model instances and resets fallback flags."""
     _PROVIDER_CACHE.clear()
+    _EMBEDDINGS_CACHE.clear()
     _RUNTIME_STATUS.update(
         {
             "active_provider": DEFAULT_PROVIDER,
             "active_model": None,
+            "embedding_provider": DEFAULT_PROVIDER,
+            "embedding_model": DEFAULT_OLLAMA_EMBEDDING_MODEL,
             "fallback_used": False,
             "fallback_reason": None,
             "last_error": None,
         }
     )
+
+
+def get_embeddings_model(
+    provider: Optional[str] = None,
+    model: Optional[str] = None,
+    force_refresh: bool = False,
+) -> Any:
+    """Returns a configured LangChain Embeddings instance (Ollama local or Google Gemini hosted)."""
+    config = LLMConfig.from_env(
+        embedding_provider_override=provider,
+        embedding_model_override=model,
+    )
+    emb_provider = config.embedding_provider
+    emb_model = (
+        config.gemini_embedding_model
+        if emb_provider == "gemini"
+        else config.ollama_embedding_model
+    )
+    cache_key = (emb_provider, emb_model, config.ollama_base_url)
+
+    _RUNTIME_STATUS["embedding_provider"] = emb_provider
+    _RUNTIME_STATUS["embedding_model"] = emb_model
+
+    if not force_refresh and cache_key in _EMBEDDINGS_CACHE:
+        return _EMBEDDINGS_CACHE[cache_key]
+
+    if emb_provider == "gemini":
+        api_key = validate_gemini_api_key(config.gemini_api_key)
+        try:
+            from langchain_google_genai import GoogleGenerativeAIEmbeddings
+        except ImportError as exc:
+            raise ConfigurationError(
+                "langchain-google-genai is not installed. Run 'pip install langchain-google-genai'.",
+                provider="gemini",
+            ) from exc
+
+        logger.info("Initializing hosted GoogleGenerativeAIEmbeddings with model: %s", emb_model)
+        embeddings = GoogleGenerativeAIEmbeddings(
+            model=emb_model,
+            google_api_key=api_key,
+        )
+        _EMBEDDINGS_CACHE[cache_key] = embeddings
+        return embeddings
+
+    # Local Ollama embeddings (default for local development)
+    import ollama
+    from langchain_ollama import OllamaEmbeddings
+
+    try:
+        res = ollama.list()
+        available = [
+            m.get("name") or getattr(m, "model", "")
+            for m in (res.get("models", []) if isinstance(res, dict) else getattr(res, "models", []))
+        ]
+        if emb_model == DEFAULT_OLLAMA_EMBEDDING_MODEL and not any(
+            DEFAULT_OLLAMA_EMBEDDING_MODEL in m for m in available
+        ):
+            logger.info("%s embeddings model not found. Pulling from Ollama...", emb_model)
+            ollama.pull(emb_model)
+    except Exception as exc:
+        logger.warning("Could not verify/pull Ollama embedding model %s: %s", emb_model, exc)
+
+    kwargs: Dict[str, Any] = {"model": emb_model}
+    if config.ollama_base_url and config.ollama_base_url != DEFAULT_OLLAMA_BASE_URL:
+        kwargs["base_url"] = config.ollama_base_url
+    embeddings = OllamaEmbeddings(**kwargs)
+    _EMBEDDINGS_CACHE[cache_key] = embeddings
+    return embeddings
 
 
 def create_provider(config: LLMConfig) -> BaseLLMProvider:
@@ -506,17 +623,23 @@ def invoke_with_provider_policy(
 
 def get_provider_status() -> Dict[str, Any]:
     """Returns non-sensitive provider configuration and runtime status."""
+    is_render = _parse_bool(os.environ.get("RENDER"), False)
     status: Dict[str, Any] = {
         "supported_providers": list(SUPPORTED_PROVIDERS),
         "configured_provider": DEFAULT_PROVIDER,
         "active_provider": _RUNTIME_STATUS.get("active_provider"),
         "active_model": _RUNTIME_STATUS.get("active_model"),
+        "embedding_provider": _RUNTIME_STATUS.get("embedding_provider", DEFAULT_PROVIDER),
+        "embedding_model": _RUNTIME_STATUS.get("embedding_model", DEFAULT_OLLAMA_EMBEDDING_MODEL),
         "ollama_model": os.environ.get("OLLAMA_MODEL", "").strip() or "auto",
+        "ollama_embedding_model": os.environ.get("OLLAMA_EMBEDDING_MODEL", DEFAULT_OLLAMA_EMBEDDING_MODEL).strip() or DEFAULT_OLLAMA_EMBEDDING_MODEL,
         "gemini_model": os.environ.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL,
+        "gemini_embedding_model": os.environ.get("GEMINI_EMBEDDING_MODEL", DEFAULT_GEMINI_EMBEDDING_MODEL).strip() or DEFAULT_GEMINI_EMBEDDING_MODEL,
         "gemini_api_key_configured": bool(os.environ.get("GEMINI_API_KEY", "").strip()),
         "fallback_enabled": _parse_bool(os.environ.get("LLM_FALLBACK_TO_OLLAMA"), False),
         "fallback_used": _RUNTIME_STATUS.get("fallback_used", False),
         "fallback_reason": _RUNTIME_STATUS.get("fallback_reason"),
+        "persistence_mode": "ephemeral" if is_render else "local",
         "last_error": _RUNTIME_STATUS.get("last_error"),
         "config_valid": True,
         "config_error": None,
@@ -524,8 +647,12 @@ def get_provider_status() -> Dict[str, Any]:
     try:
         cfg = LLMConfig.from_env()
         status["configured_provider"] = cfg.provider
+        status["embedding_provider"] = cfg.embedding_provider
+        status["embedding_model"] = (
+            cfg.gemini_embedding_model if cfg.embedding_provider == "gemini" else cfg.ollama_embedding_model
+        )
         status["fallback_enabled"] = cfg.fallback_to_ollama
-        if cfg.provider == "gemini":
+        if cfg.provider == "gemini" or cfg.embedding_provider == "gemini":
             validate_gemini_api_key(cfg.gemini_api_key)
     except LLMProviderError as exc:
         status["config_valid"] = False

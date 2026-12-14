@@ -10,7 +10,9 @@ from dotenv import load_dotenv
 from llm_provider import (
     LLMConfig,
     LLMProviderError,
+    classify_provider_error,
     get_chat_model,
+    get_embeddings_model,
     get_provider_status,
     invoke_with_provider_policy,
     reset_provider_cache,
@@ -48,12 +50,16 @@ if os.environ.get("LANGCHAIN_TRACING_V2") == "true":
 _LLM_CACHE = None
 _EMBEDDINGS_CACHE = None
 _VECTOR_STORE = None
+_VECTOR_STORE_SIGNATURE = None
 
 
 def reset_llm_cache() -> None:
-    """Resets cached LLM instance and multi-provider cache."""
-    global _LLM_CACHE
+    """Resets cached LLM instance, embeddings, vector store, and multi-provider cache."""
+    global _LLM_CACHE, _EMBEDDINGS_CACHE, _VECTOR_STORE, _VECTOR_STORE_SIGNATURE
     _LLM_CACHE = None
+    _EMBEDDINGS_CACHE = None
+    _VECTOR_STORE = None
+    _VECTOR_STORE_SIGNATURE = None
     reset_provider_cache()
 
 
@@ -91,77 +97,175 @@ def _invoke_structured_with_policy(prompt: str, schema: Any, max_retries: int = 
 
 _ORIGINAL_GET_LLM = get_llm
 
-def get_embeddings():
-    """Initializes local OllamaEmbeddings using nomic-embed-text."""
-    global _EMBEDDINGS_CACHE
-    if _EMBEDDINGS_CACHE is not None:
-        return _EMBEDDINGS_CACHE
+def _active_embedding_identity() -> tuple[str, str]:
+    cfg = LLMConfig.from_env()
+    emb_provider = cfg.embedding_provider
+    emb_model = (
+        cfg.gemini_embedding_model if emb_provider == "gemini" else cfg.ollama_embedding_model
+    )
+    return emb_provider, emb_model
 
-    import ollama
-    from langchain_ollama import OllamaEmbeddings
 
-    # Ensure nomic-embed-text is pulled
+def _get_faiss_index_dir(emb_provider: Optional[str] = None, emb_model: Optional[str] = None) -> str:
+    explicit_dir = os.environ.get("FAISS_INDEX_DIR", "").strip()
+    if explicit_dir:
+        return explicit_dir
+
+    if emb_provider is None or emb_model is None:
+        emb_provider, emb_model = _active_embedding_identity()
+
+    is_render = os.environ.get("RENDER", "").strip().lower() in ("1", "true", "yes")
+    if is_render:
+        safe_model = re.sub(r"[^a-zA-Z0-9_.-]+", "_", emb_model)
+        return os.path.join("/tmp", "qp_analyzer", f"faiss_index_{emb_provider}_{safe_model}")
+
+    if emb_provider == "ollama" and emb_model == "nomic-embed-text":
+        return "faiss_index"
+
+    safe_model = re.sub(r"[^a-zA-Z0-9_.-]+", "_", emb_model)
+    return f"faiss_index_{emb_provider}_{safe_model}"
+
+
+def _read_index_metadata(index_path: str) -> Optional[Dict[str, Any]]:
+    meta_path = os.path.join(index_path, "index_meta.json")
+    if not os.path.exists(meta_path):
+        return None
     try:
-        available = [m['name'] for m in ollama.list().get('models', [])]
-        if not any("nomic-embed-text" in m for m in available):
-            print("nomic-embed-text embeddings model not found. Pulling from Ollama...")
-            ollama.pull("nomic-embed-text")
-    except Exception as e:
-        print(f"Warning: Could not pull nomic-embed-text: {e}")
+        with open(meta_path, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return None
 
-    _EMBEDDINGS_CACHE = OllamaEmbeddings(model="nomic-embed-text")
-    return _EMBEDDINGS_CACHE
+
+def _write_index_metadata(index_path: str, emb_provider: str, emb_model: str, dimension: Optional[int]) -> None:
+    os.makedirs(index_path, exist_ok=True)
+    meta_path = os.path.join(index_path, "index_meta.json")
+    payload = {
+        "embedding_provider": emb_provider,
+        "embedding_model": emb_model,
+        "dimension": dimension,
+        "updated_at": datetime.utcnow().isoformat(),
+    }
+    with open(meta_path, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2)
+
+
+def get_embeddings():
+    """Initializes configured embeddings model (local Ollama or hosted Google Gemini)."""
+    global _EMBEDDINGS_CACHE
+    embeddings = get_embeddings_model()
+    _EMBEDDINGS_CACHE = embeddings
+    return embeddings
+
 
 def get_vector_store():
-    """Initializes or loads local FAISS vector store."""
-    global _VECTOR_STORE
-    if _VECTOR_STORE is not None:
+    """Initializes or loads FAISS vector store after validating embedding-model compatibility."""
+    global _VECTOR_STORE, _VECTOR_STORE_SIGNATURE
+
+    emb_provider, emb_model = _active_embedding_identity()
+    index_path = _get_faiss_index_dir(emb_provider, emb_model)
+    signature = (emb_provider, emb_model, index_path)
+
+    if _VECTOR_STORE is not None and _VECTOR_STORE_SIGNATURE == signature:
         return _VECTOR_STORE
 
     from langchain_community.vectorstores import FAISS
+
     embeddings = get_embeddings()
-    index_path = "faiss_index"
+    faiss_file = os.path.join(index_path, "index.faiss")
 
-    if os.path.exists(index_path):
-        try:
-            _VECTOR_STORE = FAISS.load_local(index_path, embeddings, allow_dangerous_deserialization=True)
-            print("Successfully loaded FAISS vector database from disk.")
-            return _VECTOR_STORE
-        except Exception as e:
-            print(f"Failed loading FAISS index from disk: {e}. Initializing empty database.")
+    if os.path.exists(faiss_file):
+        meta = _read_index_metadata(index_path)
+        meta_matches = (
+            meta is not None
+            and meta.get("embedding_provider") == emb_provider
+            and meta.get("embedding_model") == emb_model
+        )
+        legacy_ollama_ok = (
+            meta is None
+            and emb_provider == "ollama"
+            and "nomic-embed-text" in emb_model
+        )
 
-    # Initialize empty FAISS index with a placeholder doc
-    _VECTOR_STORE = FAISS.from_texts(["Question Paper Intelligence Platform initialized."], embeddings)
-    _VECTOR_STORE.save_local(index_path)
-    print("Created and saved new FAISS database.")
-    return _VECTOR_STORE
+        if meta_matches or legacy_ollama_ok:
+            try:
+                store = FAISS.load_local(index_path, embeddings, allow_dangerous_deserialization=True)
+                dim = getattr(getattr(store, "index", None), "d", None)
+                if meta is not None and meta.get("dimension") and dim and meta.get("dimension") != dim:
+                    raise ValueError(
+                        f"FAISS dimension mismatch: metadata={meta.get('dimension')} vs index={dim}"
+                    )
+                if meta is None:
+                    _write_index_metadata(index_path, emb_provider, emb_model, dim)
+                _VECTOR_STORE = store
+                _VECTOR_STORE_SIGNATURE = signature
+                logger.info("Loaded compatible FAISS index from %s (%s/%s)", index_path, emb_provider, emb_model)
+                return _VECTOR_STORE
+            except Exception as exc:
+                logger.warning(
+                    "Existing FAISS index at %s could not be loaded safely (%s). Rebuilding fresh index.",
+                    index_path,
+                    exc,
+                )
+        else:
+            logger.warning(
+                "FAISS index at %s was built with %s/%s, incompatible with active %s/%s. Rebuilding fresh index.",
+                index_path,
+                (meta or {}).get("embedding_provider", "unknown"),
+                (meta or {}).get("embedding_model", "unknown"),
+                emb_provider,
+                emb_model,
+            )
+
+    try:
+        os.makedirs(index_path, exist_ok=True)
+        store = FAISS.from_texts(["Question Paper Intelligence Platform initialized."], embeddings)
+        store.save_local(index_path)
+        dim = getattr(getattr(store, "index", None), "d", None)
+        _write_index_metadata(index_path, emb_provider, emb_model, dim)
+        _VECTOR_STORE = store
+        _VECTOR_STORE_SIGNATURE = signature
+        logger.info("Created fresh FAISS index at %s for %s/%s", index_path, emb_provider, emb_model)
+        return _VECTOR_STORE
+    except LLMProviderError:
+        raise
+    except Exception as exc:
+        raise classify_provider_error(exc, provider=emb_provider) from exc
 
 
 def index_document_text(text: str, filename: str) -> dict:
     """Chunks the text and indexes it in the FAISS vector store, saving it to disk."""
     if not text.strip():
         return {"status": "error", "message": "Document text is empty."}
-        
+
     from langchain_text_splitters import RecursiveCharacterTextSplitter
     from langchain_core.documents import Document
-    
-    # Split text into chunks
+
+    emb_provider, emb_model = _active_embedding_identity()
+    index_path = _get_faiss_index_dir(emb_provider, emb_model)
+
     splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=100)
     chunks = splitter.split_text(text)
-    
-    # Create Document objects with metadata
     docs = [Document(page_content=chunk, metadata={"source": filename}) for chunk in chunks]
-    
-    # Add to vector store
-    store = get_vector_store()
-    store.add_documents(docs)
-    
-    # Save the updated index to disk
-    store.save_local("faiss_index")
-    
+
+    try:
+        store = get_vector_store()
+        store.add_documents(docs)
+        store.save_local(index_path)
+        dim = getattr(getattr(store, "index", None), "d", None)
+        _write_index_metadata(index_path, emb_provider, emb_model, dim)
+    except LLMProviderError:
+        raise
+    except Exception as exc:
+        raise classify_provider_error(exc, provider=emb_provider) from exc
+
     return {
         "status": "success",
-        "message": f"Successfully indexed {len(chunks)} text chunks from '{filename}' into vector store."
+        "filename": filename,
+        "chunks_indexed": len(chunks),
+        "embedding_provider": emb_provider,
+        "embedding_model": emb_model,
+        "message": f"Successfully indexed {len(chunks)} text chunks from '{filename}' into vector store.",
     }
 
 
@@ -1217,8 +1321,16 @@ def generate_questions_rag(query: str, count: int) -> dict:
         list(set([doc.metadata.get("source", "Uploaded") for doc in real_docs if doc.metadata]))
     )
 
-    prompt = f"""Generate exactly {count} questions grounded in the context provided below.
-If context indicates no relevant indexed document chunks were found, clearly state that retrieval was empty or keep questions general without fabricating document citations.
+    if retrieval_empty:
+        return {
+            "questions": [],
+            "summary": {"difficulty": {}, "bloom": {}},
+            "retrieved_sources": [],
+            "retrieval_empty": True,
+            "note": "No indexed document chunks matched your query. Upload a PDF, DOCX, or TXT file first to generate source-grounded questions.",
+        }
+
+    prompt = f"""Generate exactly {count} questions grounded strictly in the context provided below.
 
 LANGUAGE CRITERIA:
 - The generated questions must be written in English by default.
@@ -1255,7 +1367,7 @@ Provide ONLY the raw JSON object.
             "bloom": blooms
         },
         "retrieved_sources": retrieved_sources,
-        "retrieval_empty": retrieval_empty,
+        "retrieval_empty": False,
     }
 
 # ------------------ CONVERSATIONAL AGENT / SUPERVISOR ------------------

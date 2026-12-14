@@ -21,10 +21,16 @@ def clean_provider_env(monkeypatch):
 
     for var in (
         "LLM_PROVIDER",
+        "EMBEDDING_PROVIDER",
         "OLLAMA_MODEL",
         "OLLAMA_BASE_URL",
+        "OLLAMA_EMBEDDING_MODEL",
         "GEMINI_API_KEY",
         "GEMINI_MODEL",
+        "GEMINI_EMBEDDING_MODEL",
+        "FAISS_INDEX_DIR",
+        "RENDER",
+        "FLASK_DEBUG",
         "LLM_FALLBACK_TO_OLLAMA",
         "LLM_TIMEOUT_SECONDS",
         "LLM_MAX_RETRIES",

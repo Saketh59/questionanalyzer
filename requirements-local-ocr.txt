@@ -1,0 +1,9 @@
+# Optional heavy ML / local-only OCR packages (not required for cloud Render deployment,
+# where tesseract-ocr + pytesseract handles image OCR within free-tier memory limits).
+torch>=2.1.0
+transformers==4.43.3
+sentencepiece==0.2.0
+easyocr==1.7.1
+opencv-python-headless==4.10.0.84
+langchain-huggingface
+huggingface_hub

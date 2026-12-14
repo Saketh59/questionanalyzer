@@ -59,10 +59,10 @@ All LangGraph nodes, RAG generation, structured analysis, and tool-calling agent
 
 ## 🛠️ Tech Stack
 
-- **Core**: Python 3.13, Flask, SQLAlchemy, SQLite, Pydantic v2
+- **Core**: Python 3.13, Flask, Gunicorn, SQLAlchemy, SQLite, Pydantic v2
 - **AI / LLM Orchestration**: LangGraph, LangChain, `langchain-ollama`, `langchain-google-genai`
-- **Embeddings & Vector Search**: FAISS (`faiss-cpu`) with `OllamaEmbeddings(model="nomic-embed-text")`
-- **Data & OCR Processing**: Pandas, PyPDF2, docx XML parsing, Pillow, pytesseract / EasyOCR
+- **Embeddings & Vector Search**: FAISS (`faiss-cpu`) with `OllamaEmbeddings` (`nomic-embed-text`) locally and `GoogleGenerativeAIEmbeddings` (`gemini-embedding-001`) in cloud mode
+- **Data & OCR Processing**: Pandas, PyPDF2, docx XML parsing, Pillow, pytesseract / Tesseract OCR (optional local EasyOCR in `requirements-local-ocr.txt`)
 - **Testing**: `pytest`
 
 ---
@@ -89,25 +89,34 @@ ollama pull nomic-embed-text
    ```powershell
    Copy-Item .env.example .env
    ```
-3. Set `LLM_PROVIDER=gemini`, `GEMINI_API_KEY`, and `GEMINI_MODEL` in `.env`:
+3. Set `LLM_PROVIDER=gemini`, `EMBEDDING_PROVIDER=gemini`, `GEMINI_API_KEY`, `GEMINI_MODEL`, and `GEMINI_EMBEDDING_MODEL` in `.env`:
    ```env
    LLM_PROVIDER=gemini
+   EMBEDDING_PROVIDER=gemini
    GEMINI_API_KEY=your-real-key-in-local-env-only
    GEMINI_MODEL=gemini-2.5-flash
+   GEMINI_EMBEDDING_MODEL=gemini-embedding-001
    ```
-   > **Note**: Keep `nomic-embed-text` available in Ollama if you use FAISS embedding indexing/retrieval alongside Gemini chat generation, because the existing FAISS embedding layer (`OllamaEmbeddings`) is preserved unchanged.
+   > **Note**: Each FAISS index stores `index_meta.json` recording its embedding provider, model, and vector dimension. Incompatible indexes are automatically rebuilt with the active embedding model rather than failing with dimension mismatches.
 
 ### 4. Environment Variables Reference (`.env.example`)
 | Variable | Default | Description |
 |---|---|---|
-| `SECRET_KEY` | `dev-secret-key` | Flask session secret key |
-| `QA_DB_URL` | `sqlite:///qa.db` | SQLAlchemy database URL |
+| `SECRET_KEY` | `dev-secret-key` (or random on Render) | Flask session secret key |
+| `FLASK_DEBUG` | `false` | Enable Flask debug mode (keep `false` in production) |
+| `PORT` | `5000` (or `10000` in Docker) | HTTP listen port |
+| `QA_DB_URL` | `sqlite:///qa.db` (`/tmp/qp_analyzer/qa.db` on Render) | SQLAlchemy database URL |
 | `USE_LANGCHAIN` | `true` | Enable LangChain / LangGraph pipelines |
+| `MAX_UPLOAD_MB` | `10` | Maximum upload payload size in MB |
 | `LLM_PROVIDER` | `ollama` | Active LLM provider (`ollama` or `gemini`) |
+| `EMBEDDING_PROVIDER` | matches `LLM_PROVIDER` | Active embedding provider (`ollama` or `gemini`) |
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | Local Ollama server URL |
 | `OLLAMA_MODEL` | auto (`qwen2.5:7b` priority) | Explicit Ollama chat model name |
+| `OLLAMA_EMBEDDING_MODEL` | `nomic-embed-text` | Local Ollama embedding model |
 | `GEMINI_API_KEY` | *(empty)* | Google Gemini API key (required for `gemini`) |
-| `GEMINI_MODEL` | `gemini-2.5-flash` | Gemini model name |
+| `GEMINI_MODEL` | `gemini-2.5-flash` | Gemini chat model name |
+| `GEMINI_EMBEDDING_MODEL` | `gemini-embedding-001` | Hosted Gemini embedding model |
+| `FAISS_INDEX_DIR` | auto by provider/env | Explicit FAISS directory path |
 | `LLM_FALLBACK_TO_OLLAMA` | `false` | Opt-in fallback to Ollama if Gemini fails |
 | `LLM_TIMEOUT_SECONDS` | `30` | Hosted request timeout in seconds |
 | `LLM_MAX_RETRIES` | `2` | Provider/SDK retry count |
@@ -162,9 +171,24 @@ curl -X POST http://localhost:5000/api/analyze/structured \
 
 When `/api/agent/chat` receives tool-oriented queries (e.g., `"Search uploaded papers for normalization"` or `"What are the prerequisites for trees?"`), the Supervisor routes them through `ask_agent_with_tools()`.
 
-### 3. Hybrid RAG Workflow (Preserved)
-1. **Ingestion (`POST /api/rag/upload`)**: Extracts text from PDF, DOCX, TXT, or images -> chunks via `RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=100)` -> embeds with `OllamaEmbeddings(model="nomic-embed-text")` -> persists to `faiss_index/`.
-2. **Retrieval & Grounded Generation (`POST /api/rag/generate`)**: Retrieves top-$k$ chunks from FAISS, filters initialization placeholders, generates structured `RAGQuestionsResponse` output using whichever provider is active (`ollama` or `gemini`), and returns `retrieved_sources` and `retrieval_empty`.
+### 3. Hybrid RAG Workflow (Preserved + Cloud Compatible)
+1. **Ingestion (`POST /api/rag/upload`)**: Extracts text from PDF, DOCX, TXT, MD, CSV, or images (Tesseract OCR) -> chunks via `RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=100)` -> embeds with `OllamaEmbeddings` locally or `GoogleGenerativeAIEmbeddings` in cloud mode -> persists to FAISS with `index_meta.json` validation.
+2. **Retrieval & Grounded Generation (`POST /api/rag/generate`)**: Retrieves top-$k$ chunks from FAISS, filters initialization placeholders, returns a transparent empty state (`retrieval_empty: true`, `questions: []`) if no documents are indexed yet, and generates structured `RAGQuestionsResponse` output when context is present.
+
+---
+
+## ☁️ Render Cloud Deployment
+
+QP Analyzer includes a production `Dockerfile`, `gunicorn.conf.py`, `.dockerignore`, and `render.yaml` Blueprint:
+1. Push the repository to GitHub (`origin: https://github.com/Saketh59/questionanalyzer.git`), ensuring `.env` is never committed.
+2. In the Render Dashboard, select **New + -> Blueprint** (or **Web Service** with **Docker** runtime) and connect your GitHub repository.
+3. Configure secrets in Render Dashboard (**Environment** tab):
+   - `GEMINI_API_KEY`: your Google AI Studio API key (never committed to Git or `render.yaml`).
+   - `SECRET_KEY`: auto-generated by `render.yaml` (or provide a strong random secret).
+   - `LLM_PROVIDER=gemini`, `EMBEDDING_PROVIDER=gemini`, `GEMINI_MODEL=gemini-2.5-flash`, `GEMINI_EMBEDDING_MODEL=gemini-embedding-001`, `FLASK_DEBUG=false`, `RENDER=true`.
+4. Render builds the Docker image (`python:3.13-slim` + `tesseract-ocr` + `libgomp1`), runs Gunicorn (`gunicorn -c gunicorn.conf.py app:app`), and verifies `/health`.
+
+> **Persistence Limitation on Render Free Tier**: Free Render web services use an **ephemeral filesystem**. SQLite (`qa.db` under `/tmp/qp_analyzer/qa.db`) and uploaded FAISS indexes reset whenever the container restarts or redeploys. Users can upload PDF/DOCX/TXT/image documents in each session; for durable persistence across restarts, attach a Render Persistent Disk or configure `QA_DB_URL` to a managed PostgreSQL database.
 
 ---
 

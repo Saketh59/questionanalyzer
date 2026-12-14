@@ -1,8 +1,10 @@
 from flask import Flask, render_template, request, jsonify, Response, redirect, url_for, session
+from werkzeug.utils import secure_filename
 import json
 from collections import Counter
 import re
 import os
+import secrets
 from datetime import datetime
 
 # Load env variables from .env if present
@@ -14,9 +16,14 @@ except Exception:
 
 
 # Persistence (SQLAlchemy)
-from sqlalchemy import create_engine, Column, Integer, String, DateTime, Text
+from sqlalchemy import create_engine, Column, Integer, String, DateTime, Text, text as sql_text
 from sqlalchemy.orm import declarative_base, sessionmaker
 import pandas as pd
+
+
+def _fallback_sanitize_secret(text_val: str) -> str:
+    return re.sub(r"AIza[0-9A-Za-z\-_]{20,}", "[REDACTED]", str(text_val or ""))
+
 
 # LangChain Settings
 USE_LANGCHAIN = os.environ.get("USE_LANGCHAIN", "true").lower() in ("1", "true", "yes")
@@ -38,6 +45,9 @@ if USE_LANGCHAIN:
     except Exception as e:
         print(f"Failed to import langchain_analyzer: {e}")
         USE_LANGCHAIN = False
+        sanitize_secret_text = _fallback_sanitize_secret
+else:
+    sanitize_secret_text = _fallback_sanitize_secret
 
 
 def _provider_error_status_code(exc: Exception) -> int:
@@ -80,14 +90,111 @@ def init_pipelines():
     pass
 
 
+IS_RENDER = os.environ.get("RENDER", "").strip().lower() in ("1", "true", "yes")
+FLASK_DEBUG = os.environ.get("FLASK_DEBUG", "false").strip().lower() in ("1", "true", "yes")
+MAX_UPLOAD_MB = max(1, int(os.environ.get("MAX_UPLOAD_MB", "10")))
+
+ALLOWED_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".tiff"}
+ALLOWED_COMPARE_EXTENSIONS = {".pdf"}
+ALLOWED_ANALYZE_FILE_EXTENSIONS = {".pdf"} | ALLOWED_IMAGE_EXTENSIONS
+ALLOWED_RAG_EXTENSIONS = {".pdf", ".docx", ".txt", ".md", ".csv"} | ALLOWED_IMAGE_EXTENSIONS
+
+
+def _sanitize_and_validate_upload(
+    file_storage,
+    allowed_extensions: set[str],
+    default_name: str = "upload",
+) -> tuple[str, str]:
+    """Prevents path traversal and validates uploaded file extensions."""
+    raw_name = (file_storage.filename or "").replace("\\", "/")
+    base_name = os.path.basename(raw_name)
+    safe_name = secure_filename(base_name)
+    if not safe_name:
+        raise ValueError(f"Invalid filename for {default_name}.")
+    _, ext = os.path.splitext(safe_name.lower())
+    if ext not in allowed_extensions:
+        allowed_str = ", ".join(sorted(allowed_extensions))
+        raise ValueError(f"Unsupported file type '{ext or 'none'}'. Allowed types: {allowed_str}.")
+    return safe_name, ext
+
+
+def _resolve_db_url() -> str:
+    configured = os.environ.get("QA_DB_URL", "").strip()
+    if configured:
+        if configured.startswith("sqlite:///") and not configured.startswith("sqlite:///:memory:"):
+            db_file = configured[len("sqlite:///"):]
+            parent = os.path.dirname(db_file)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+        return configured
+    if IS_RENDER:
+        os.makedirs("/tmp/qp_analyzer", exist_ok=True)
+        return "sqlite:////tmp/qp_analyzer/qa.db"
+    return "sqlite:///qa.db"
+
+
 app = Flask(__name__, template_folder="templates", static_folder="static")
 # Secret key for sessions (use environment variable in production)
-app.secret_key = os.environ.get("SECRET_KEY", "dev-secret-key")
+_configured_secret = os.environ.get("SECRET_KEY", "").strip()
+if _configured_secret:
+    app.secret_key = _configured_secret
+elif IS_RENDER:
+    app.secret_key = secrets.token_hex(32)
+else:
+    app.secret_key = "dev-secret-key"
 
-DB_URL = os.environ.get("QA_DB_URL", "sqlite:///qa.db")
-engine = create_engine(DB_URL, future=True)
+app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_MB * 1024 * 1024
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+
+DB_URL = _resolve_db_url()
+engine_kwargs = {"future": True}
+if DB_URL.startswith("sqlite"):
+    engine_kwargs["connect_args"] = {"check_same_thread": False}
+engine = create_engine(DB_URL, **engine_kwargs)
 SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
 Base = declarative_base()
+
+
+@app.errorhandler(413)
+def handle_file_too_large(_err):
+    return jsonify({"error": f"Uploaded file exceeds the maximum allowed size of {MAX_UPLOAD_MB} MB."}), 413
+
+
+@app.errorhandler(500)
+def handle_internal_server_error(_err):
+    return jsonify({"error": "An internal server error occurred. Please try again."}), 500
+
+
+@app.route("/health", methods=["GET"])
+def health_check():
+    """Lightweight health check endpoint for cloud orchestrators (Render)."""
+    db_ok = True
+    db = SessionLocal()
+    try:
+        db.execute(sql_text("SELECT 1"))
+    except Exception:
+        db_ok = False
+    finally:
+        db.close()
+
+    payload = {
+        "status": "ok" if db_ok else "degraded",
+        "service": "qp-analyzer",
+        "database": "ok" if db_ok else "error",
+        "use_langchain": USE_LANGCHAIN,
+        "persistence_mode": "ephemeral" if IS_RENDER else "local",
+    }
+    if USE_LANGCHAIN:
+        status = get_provider_status()
+        payload.update(
+            {
+                "llm_provider": status.get("configured_provider"),
+                "embedding_provider": status.get("embedding_provider"),
+                "config_valid": status.get("config_valid"),
+            }
+        )
+    return jsonify(payload), (200 if db_ok else 503)
 
 
 # ------------------------------ Subject Topic Config ------------------------------
@@ -474,11 +581,11 @@ def api_compare_papers():
     questions_by_paper: list[list[str]] = []
     paper_names: list[str] = []
     for f in files:
-        name = (f.filename or "Paper").rsplit('/', 1)[-1]
         try:
+            name, _ = _sanitize_and_validate_upload(f, ALLOWED_COMPARE_EXTENSIONS, default_name="paper.pdf")
             text = _extract_text_from_pdf(f.stream)
         except Exception as e:
-            return jsonify({"error": f"Failed to read {name}: {e}"}), 400
+            return jsonify({"error": sanitize_secret_text(f"Failed to read uploaded PDF: {e}")}), 400
         qs = _extract_questions_from_text(text)
         questions_by_paper.append(qs)
         paper_names.append(name)
@@ -761,15 +868,16 @@ def api_analyze_file():
     if not f:
         return jsonify({"error": "No file provided. Use form field 'file'."}), 400
 
-    filename = (f.filename or "").lower()
     try:
-        if filename.endswith(".pdf"):
+        safe_name, ext = _sanitize_and_validate_upload(
+            f, ALLOWED_ANALYZE_FILE_EXTENSIONS, default_name="document"
+        )
+        if ext == ".pdf":
             text = _extract_text_from_pdf(f.stream)
         else:
-            # Assume image
             text = _extract_text_from_image(f.stream)
     except Exception as e:
-        return jsonify({"error": f"Failed to extract text: {e}"}), 400
+        return jsonify({"error": sanitize_secret_text(f"Failed to extract text: {e}")}), 400
 
     # Split extracted text into candidate questions (simple heuristic)
     # Split by newlines and ask-lines that end with '?' or are reasonably long statements.
@@ -1105,21 +1213,38 @@ def api_rag_upload():
     if not f:
         return jsonify({"error": "No file provided. Use form field 'file'."}), 400
 
-    filename = (f.filename or "uploaded_document").lower()
     try:
-        if filename.endswith(".pdf"):
+        filename, ext = _sanitize_and_validate_upload(
+            f, ALLOWED_RAG_EXTENSIONS, default_name="uploaded_document"
+        )
+    except ValueError as ve:
+        return jsonify({"error": str(ve)}), 400
+
+    try:
+        if ext == ".pdf":
             text = _extract_text_from_pdf(f.stream)
-        elif filename.endswith(".docx"):
+        elif ext == ".docx":
             text = _extract_text_from_docx(f.stream)
-        elif filename.endswith((".png", ".jpg", ".jpeg", ".bmp", ".tiff")):
+        elif ext in ALLOWED_IMAGE_EXTENSIONS:
             text = _extract_text_from_image(f.stream)
         else:
             text = f.read().decode("utf-8", errors="ignore")
-            
+
         res = langchain_analyzer.index_document_text(text, filename)
         return jsonify(res)
+    except LLMProviderError as e:
+        return (
+            jsonify(
+                {
+                    "error": sanitize_secret_text(str(e)),
+                    "error_type": getattr(e, "error_type", "provider_error"),
+                    "provider": getattr(e, "provider", None),
+                }
+            ),
+            _provider_error_status_code(e),
+        )
     except Exception as e:
-        return jsonify({"error": f"Failed to index file: {e}"}), 500
+        return jsonify({"error": sanitize_secret_text(f"Failed to index file: {e}")}), 400
 
 
 @app.route("/api/rag/generate", methods=["POST"])
@@ -1500,8 +1625,8 @@ def api_export_pdf():
 </html>
 """
         return html_content
-    except Exception as e:
-        return f"<html><body><h1>Export failed</h1><p>{e}</p></body></html>", 500
+    except Exception:
+        return "<html><body><h1>Export failed</h1><p>Could not generate printable export.</p></body></html>", 500
     finally:
         db.close()
 
@@ -1551,7 +1676,7 @@ def api_agent_approve():
             "summary": res.get("export_results", {}).get("summary_markdown", "")
         })
     except Exception as e:
-        return jsonify({"error": f"Failed to approve: {e}"}), 500
+        return jsonify({"error": sanitize_secret_text(f"Failed to approve: {e}")}), 500
     finally:
         db.close()
 
@@ -1609,13 +1734,14 @@ def api_agent_reject():
             "response": response_text
         })
     except Exception as e:
-        return jsonify({"error": f"Failed to regenerate: {e}"}), 500
+        return jsonify({"error": sanitize_secret_text(f"Failed to regenerate: {e}")}), 500
     finally:
         db.close()
 
 
 if __name__ == "__main__":
-    # Start the Flask app
-    app.run(debug=True, host="0.0.0.0", port=5000)
+    # Start the Flask app (debug disabled by default; set FLASK_DEBUG=true locally if needed)
+    port = int(os.environ.get("PORT", "5000"))
+    app.run(debug=FLASK_DEBUG, host="0.0.0.0", port=port)
 
 
