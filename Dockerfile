@@ -1,4 +1,5 @@
-FROM python:3.13-slim
+
+FROM python:3.11-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -9,7 +10,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 # Install minimal system dependencies:
-# - tesseract-ocr: lightweight OCR engine for uploaded image question papers
+# - tesseract-ocr: OCR engine for uploaded image question papers
 # - libgomp1: OpenMP runtime required by faiss-cpu
 RUN apt-get update && apt-get install -y --no-install-recommends \
     tesseract-ocr \
@@ -17,7 +18,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
-RUN pip install --upgrade pip && pip install --no-cache-dir -r requirements.txt
+
+RUN pip install --upgrade pip && \
+    pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
