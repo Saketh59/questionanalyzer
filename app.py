@@ -5,18 +5,80 @@ import re
 import os
 from datetime import datetime
 
-# Optional ML imports (lazy)
-_TRANSFORMERS_AVAILABLE = False
+# Load env variables from .env if present
 try:
-    from transformers import pipeline
-    _TRANSFORMERS_AVAILABLE = True
+    from dotenv import load_dotenv
+    load_dotenv()
 except Exception:
-    _TRANSFORMERS_AVAILABLE = False
+    pass
+
 
 # Persistence (SQLAlchemy)
 from sqlalchemy import create_engine, Column, Integer, String, DateTime, Text
 from sqlalchemy.orm import declarative_base, sessionmaker
 import pandas as pd
+
+# LangChain Settings
+USE_LANGCHAIN = os.environ.get("USE_LANGCHAIN", "true").lower() in ("1", "true", "yes")
+if USE_LANGCHAIN:
+    try:
+        import langchain_analyzer
+        from llm_provider import (
+            ConfigurationError,
+            LLMConfig,
+            LLMProviderError,
+            MissingAPIKeyError,
+            ProviderAuthenticationError,
+            ProviderRateLimitError,
+            ProviderTimeoutError,
+            get_provider_status,
+            sanitize_secret_text,
+        )
+        print("LangChain module loaded successfully and enabled.")
+    except Exception as e:
+        print(f"Failed to import langchain_analyzer: {e}")
+        USE_LANGCHAIN = False
+
+
+def _provider_error_status_code(exc: Exception) -> int:
+    if isinstance(exc, (MissingAPIKeyError, ProviderAuthenticationError)):
+        return 401
+    if isinstance(exc, ConfigurationError):
+        return 400
+    if isinstance(exc, ProviderRateLimitError):
+        return 429
+    if isinstance(exc, ProviderTimeoutError):
+        return 504
+    return 502
+
+
+def _maybe_hosted_provider_error_response(exc: Exception):
+    """Returns an explicit HTTP error response when a hosted provider fails without fallback."""
+    if not USE_LANGCHAIN or not isinstance(exc, LLMProviderError):
+        return None
+    try:
+        cfg = LLMConfig.from_env()
+        is_hosted = cfg.provider == "gemini"
+    except Exception:
+        is_hosted = os.environ.get("LLM_PROVIDER", "ollama").strip().lower() == "gemini"
+    if not is_hosted:
+        return None
+    return (
+        jsonify(
+            {
+                "error": sanitize_secret_text(str(exc)),
+                "error_type": getattr(exc, "error_type", "provider_error"),
+                "provider": getattr(exc, "provider", None) or "gemini",
+            }
+        ),
+        _provider_error_status_code(exc),
+    )
+
+
+def init_pipelines():
+    """Placeholder for ML pipeline initialization."""
+    pass
+
 
 app = Flask(__name__, template_folder="templates", static_folder="static")
 # Secret key for sessions (use environment variable in production)
@@ -77,6 +139,34 @@ class GenerationRecord(Base):
     text = Column(Text, nullable=False)
     difficulty = Column(String(16), nullable=False)
     bloom = Column(String(16), nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class TeacherPreference(Base):
+    __tablename__ = "teacher_preferences"
+    id = Column(Integer, primary_key=True)
+    user_email = Column(String(128), unique=True, nullable=False)
+    difficulty = Column(String(32), default="any")
+    bloom = Column(String(32), default="any")
+    pattern = Column(Text, nullable=True)
+    marks_distribution = Column(Text, nullable=True)
+    question_types = Column(Text, nullable=True)
+    updated_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class AgentStateRecord(Base):
+    __tablename__ = "agent_state_records"
+    id = Column(String(64), primary_key=True)
+    state_data = Column(Text, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class ChatMessage(Base):
+    __tablename__ = "chat_messages"
+    id = Column(Integer, primary_key=True)
+    user_email = Column(String(128), nullable=False)
+    role = Column(String(16), nullable=False)  # "user" or "assistant"
+    content = Column(Text, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
 
@@ -210,122 +300,15 @@ def _feedback_heuristic(q: str, difficulty: str, bloom: str, readability: int) -
     return suggestions[:4] or ["Good question. Consider minor refinements for clarity and alignment with outcomes."]
 
 
-_OPENAI_AVAILABLE = False
-try:
-    # Optional; only used if env USE_OPENAI_FEEDBACK=true
-    import openai  # type: ignore
-    _OPENAI_AVAILABLE = True
-except Exception:
-    _OPENAI_AVAILABLE = False
-
-
 def generate_feedback_suggestions(q: str, difficulty: str, bloom: str, readability: int) -> list[str]:
-    use_openai = os.environ.get("USE_OPENAI_FEEDBACK", "false").lower() in ("1", "true", "yes")
-    api_key = os.environ.get("OPENAI_API_KEY")
-    if use_openai and _OPENAI_AVAILABLE and api_key:
-        try:
-            openai.api_key = api_key
-            prompt = (
-                "Provide up to 4 concise suggestions to improve the following question for higher-order thinking, clarity, and alignment with learning outcomes.\n"
-                f"Question: {q}\n"
-                f"Current labels: Difficulty={difficulty}, Bloom={bloom}, Readability={readability}.\n"
-                "Suggestions as a bullet list, no preface:"
-            )
-            resp = openai.ChatCompletion.create(
-                model=os.environ.get("OPENAI_MODEL", "gpt-3.5-turbo"),
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.4,
-                max_tokens=180,
-            )
-            text = resp["choices"][0]["message"]["content"].strip()
-            # Split into lines and clean bullets
-            lines = [re.sub(r"^[\-\*]\s*", "", ln).strip() for ln in text.splitlines() if ln.strip()]
-            return lines[:4] or _feedback_heuristic(q, difficulty, bloom, readability)
-        except Exception:
-            # Fallback to heuristic
-            pass
     return _feedback_heuristic(q, difficulty, bloom, readability)
 
 
+
 # ------------------------------ Optional file OCR/Parsing ------------------------------
-_PYPDF2_AVAILABLE = False
-_PIL_AVAILABLE = False
-_TESSERACT_AVAILABLE = False
-_EASYOCR_AVAILABLE = False
-try:
-    import PyPDF2  # type: ignore
-    _PYPDF2_AVAILABLE = True
-except Exception:
-    _PYPDF2_AVAILABLE = False
-try:
-    from PIL import Image  # type: ignore
-    _PIL_AVAILABLE = True
-except Exception:
-    _PIL_AVAILABLE = False
-try:
-    import pytesseract  # type: ignore
-    _TESSERACT_AVAILABLE = True
-except Exception:
-    _TESSERACT_AVAILABLE = False
-
-try:
-    import easyocr  # type: ignore
-    _EASYOCR_AVAILABLE = True
-except Exception:
-    _EASYOCR_AVAILABLE = False
-
 _easyocr_reader = None  # lazy cache
 
 
-# ------------------------------ Optional ML Pipelines ------------------------------
-
-_cls_pipeline = None
-_qg_pipeline = None
-
-def init_pipelines():
-    global _cls_pipeline, _qg_pipeline
-    if not _TRANSFORMERS_AVAILABLE:
-        return
-    analyzer_model = os.environ.get("ANALYZER_MODEL", "roberta-large-mnli")
-    qg_model = os.environ.get("QG_MODEL", "mrm8488/t5-base-finetuned-question-generation-ap")
-    try:
-        # Zero-shot classification using RoBERTa MNLI (BERT/Roberta family)
-        _cls_pipeline = pipeline("zero-shot-classification", model=analyzer_model)
-    except Exception:
-        _cls_pipeline = None
-    try:
-        # T5 model fine-tuned for Question Generation on SQuAD
-        _qg_pipeline = pipeline("text2text-generation", model=qg_model)
-    except Exception:
-        _qg_pipeline = None
-
-
-def classify_bloom_ml(text: str) -> str:
-    if not _cls_pipeline:
-        return classify_bloom_heuristic(text)
-    labels = ["Recall", "Apply", "Analyze"]
-    out = _cls_pipeline(text, candidate_labels=labels)
-    return out.get("labels", ["Recall"])[0]
-
-
-def predict_difficulty_ml(text: str) -> str:
-    if not _cls_pipeline:
-        return predict_difficulty_heuristic(text)
-    labels = ["Easy", "Medium", "Hard"]
-    out = _cls_pipeline(text, candidate_labels=labels)
-    return out.get("labels", ["Easy"])[0]
-
-
-def generate_question_ml(sentence: str) -> str:
-    if not _qg_pipeline:
-        return make_question_from_sentence_heuristic(sentence)
-    # Many T5 QG checkpoints accept plain text; some expect prefixes like 'generate question:'
-    prompt = f"generate question: {sentence}"
-    out = _qg_pipeline(prompt, max_new_tokens=48, num_return_sequences=1)
-    text = out[0]["generated_text"].strip()
-    if not text.endswith("?"):
-        text = text.rstrip('.') + "?"
-    return text
 
 
 # ----------------------------------- Routes -----------------------------------
@@ -348,20 +331,32 @@ def login():
 
 @app.route("/dashboard")
 def dashboard():
-    # Redirect base dashboard to Analyze section
-    return redirect(url_for("dashboard_analyze"))
+    # Redirect base dashboard to Agent section
+    return redirect(url_for("dashboard_agent"))
 
 @app.route("/dashboard/analyze")
 def dashboard_analyze():
-    return render_template("dashboard_analyze.html")
+    # Redirect consolidated page to Agent section
+    return redirect(url_for("dashboard_agent"))
 
 @app.route("/dashboard/generate")
 def dashboard_generate():
-    return render_template("dashboard_generate.html")
+    # Redirect consolidated page to Agent section
+    return redirect(url_for("dashboard_agent"))
 
 @app.route("/dashboard/compare")
 def dashboard_compare():
     return render_template("dashboard_compare.html")
+
+@app.route("/dashboard/rag")
+def dashboard_rag():
+    # Redirect consolidated page to Agent section
+    return redirect(url_for("dashboard_agent"))
+
+@app.route("/dashboard/agent")
+def dashboard_agent():
+    return render_template("dashboard_agent.html")
+
 
 @app.route("/logout")
 def logout():
@@ -372,14 +367,10 @@ def logout():
     return redirect(url_for("login"))
 # ------------------------------------ APIs ------------------------------------
 
-def analyze_text_shared(q: str, use_ml: bool) -> dict:
+def analyze_text_shared(q: str, use_ml: bool = False) -> dict:
     """Shared analyzer for a single question text."""
-    if use_ml:
-        difficulty = predict_difficulty_ml(q)
-        bloom = classify_bloom_ml(q)
-    else:
-        difficulty = predict_difficulty_heuristic(q)
-        bloom = classify_bloom_heuristic(q)
+    difficulty = predict_difficulty_heuristic(q)
+    bloom = classify_bloom_heuristic(q)
     feedback = generate_feedback_suggestions(q, difficulty, bloom, readability_score(q))
     return {
         "text": q,
@@ -388,6 +379,7 @@ def analyze_text_shared(q: str, use_ml: bool) -> dict:
         "readability": readability_score(q),
         "feedback": feedback,
     }
+
 
 
 def _extract_questions_from_text(text: str) -> list[str]:
@@ -579,6 +571,30 @@ def api_analyze():
     question = data.get("question")
     questions = data.get("questions")
 
+    if USE_LANGCHAIN:
+        try:
+            if question:
+                result = langchain_analyzer.analyze_question_langchain(question)
+                return jsonify(result)
+            elif questions and isinstance(questions, list):
+                valid_qs = [q for q in questions if isinstance(q, str) and q.strip()]
+                results = langchain_analyzer.analyze_questions_batch_langchain(valid_qs)
+                diff_counts = Counter(r["difficulty"] for r in results)
+                bloom_counts = Counter(r["bloom"] for r in results)
+                return jsonify({
+                    "results": results,
+                    "summary": {
+                        "difficulty": diff_counts,
+                        "bloom": bloom_counts,
+                    }
+                })
+        except Exception as e:
+            hosted_err = _maybe_hosted_provider_error_response(e)
+            if hosted_err is not None:
+                return hosted_err
+            print(f"LangChain analysis failed, falling back to heuristic: {e}")
+            pass
+
     use_ml = os.environ.get("USE_ML", "false").lower() in ("1", "true", "yes")
     if use_ml:
         init_pipelines()
@@ -601,8 +617,11 @@ def api_analyze():
         return jsonify({"error": "Provide 'question' or 'questions' in JSON"}), 400
 
 
+
 def _extract_text_from_pdf(file_storage) -> str:
-    if not _PYPDF2_AVAILABLE:
+    try:
+        import PyPDF2
+    except Exception:
         raise RuntimeError("PyPDF2 not installed; cannot parse PDFs. Add PyPDF2 to requirements and reinstall.")
     reader = PyPDF2.PdfReader(file_storage)
     texts = []
@@ -614,6 +633,24 @@ def _extract_text_from_pdf(file_storage) -> str:
     return "\n".join([t.strip() for t in texts if t and t.strip()])
 
 
+def _extract_text_from_docx(file_storage) -> str:
+    """Extracts text from a .docx file without external dependencies by parsing xml."""
+    try:
+        import zipfile
+        import xml.etree.ElementTree as ET
+        with zipfile.ZipFile(file_storage) as docx:
+            xml_content = docx.read('word/document.xml')
+            root = ET.fromstring(xml_content)
+            # Find all text elements (tag usually ends with }t)
+            texts = []
+            for child in root.iter():
+                if child.tag.endswith('}t'):
+                    texts.append(child.text or "")
+            return "\n".join(texts)
+    except Exception as e:
+        raise RuntimeError(f"Failed to read Word document: {e}")
+
+
 def _extract_text_from_image(file_storage) -> str:
     """Extract text from an uploaded image using Tesseract or EasyOCR fallback.
 
@@ -623,8 +660,27 @@ def _extract_text_from_image(file_storage) -> str:
     """
     global _easyocr_reader
     use_easy = os.environ.get("USE_EASYOCR", "false").lower() in ("1", "true", "yes")
+    
+    try:
+        from PIL import Image
+        _PIL_AVAILABLE = True
+    except Exception:
+        _PIL_AVAILABLE = False
+        
     if not _PIL_AVAILABLE:
         raise RuntimeError("Pillow is required to read images. Install Pillow and retry.")
+
+    try:
+        import pytesseract
+        _TESSERACT_AVAILABLE = True
+    except Exception:
+        _TESSERACT_AVAILABLE = False
+
+    try:
+        import easyocr
+        _EASYOCR_AVAILABLE = True
+    except Exception:
+        _EASYOCR_AVAILABLE = False
 
     # Always load via PIL to standardize input, then route to engine
     img = Image.open(file_storage).convert("RGB")
@@ -728,6 +784,25 @@ def api_analyze_file():
     if not candidates:
         return jsonify({"results": [], "summary": {"difficulty": {}, "bloom": {}}, "note": "No candidate questions detected in file."})
 
+    if USE_LANGCHAIN:
+        try:
+            results = langchain_analyzer.analyze_questions_batch_langchain(candidates)
+            diff_counts = Counter(r["difficulty"] for r in results)
+            bloom_counts = Counter(r["bloom"] for r in results)
+            return jsonify({
+                "results": results,
+                "summary": {
+                    "difficulty": diff_counts,
+                    "bloom": bloom_counts,
+                }
+            })
+        except Exception as e:
+            hosted_err = _maybe_hosted_provider_error_response(e)
+            if hosted_err is not None:
+                return hosted_err
+            print(f"LangChain file analysis failed, falling back to heuristic: {e}")
+            pass
+
     use_ml = os.environ.get("USE_ML", "false").lower() in ("1", "true", "yes")
     if use_ml:
         init_pipelines()
@@ -744,6 +819,7 @@ def api_analyze_file():
     })
 
 
+
 @app.route("/api/generate", methods=["POST"])
 def api_generate():
     data = request.get_json(silent=True) or {}
@@ -755,26 +831,28 @@ def api_generate():
     if not paragraph:
         return jsonify({"error": "Provide 'paragraph' in JSON"}), 400
 
-    use_ml = os.environ.get("USE_ML", "false").lower() in ("1", "true", "yes")
-    if use_ml:
-        init_pipelines()
+    if USE_LANGCHAIN:
+        try:
+            result = langchain_analyzer.generate_questions_langchain(
+                paragraph, count, preferred_difficulty, preferred_bloom
+            )
+            return jsonify(result)
+        except Exception as e:
+            hosted_err = _maybe_hosted_provider_error_response(e)
+            if hosted_err is not None:
+                return hosted_err
+            print(f"LangChain generate failed, falling back to heuristic: {e}")
+            pass
 
     sentences = simple_sentence_split(paragraph) or [paragraph]
     questions = []
     for i in range(max(count, 1)):
         s = sentences[i % len(sentences)]
-        if use_ml:
-            q = generate_question_ml(s)
-        else:
-            qbloom = None if preferred_bloom == 'any' else preferred_bloom
-            q = make_question_from_sentence_heuristic(s, qbloom)
+        qbloom = None if preferred_bloom == 'any' else preferred_bloom
+        q = make_question_from_sentence_heuristic(s, qbloom)
 
-        qdiff = predict_difficulty_ml(q) if (use_ml and preferred_difficulty == 'any') else (
-            predict_difficulty_heuristic(q) if preferred_difficulty == 'any' else preferred_difficulty
-        )
-        qb = classify_bloom_ml(q) if (use_ml and preferred_bloom == 'any') else (
-            classify_bloom_heuristic(q) if preferred_bloom == 'any' else preferred_bloom
-        )
+        qdiff = predict_difficulty_heuristic(q) if preferred_difficulty == 'any' else preferred_difficulty
+        qb = classify_bloom_heuristic(q) if preferred_bloom == 'any' else preferred_bloom
         questions.append({
             "text": q,
             "difficulty": qdiff,
@@ -791,6 +869,7 @@ def api_generate():
             "bloom": bloom_counts,
         }
     })
+
 
 
 def _make_mcq_from_sentence(sent: str) -> dict:
@@ -849,7 +928,21 @@ def api_generate_formats():
     if not paragraph:
         return jsonify({"error": "Provide 'paragraph' in JSON"}), 400
 
+    selected = [f for f in (formats or ["MCQs","FillInTheBlanks","TrueFalse","ShortAnswer","CaseStudy"]) if isinstance(f, str)]
+
+    if USE_LANGCHAIN:
+        try:
+            result = langchain_analyzer.generate_formats_langchain(paragraph, count, selected)
+            return jsonify(result)
+        except Exception as e:
+            hosted_err = _maybe_hosted_provider_error_response(e)
+            if hosted_err is not None:
+                return hosted_err
+            print(f"LangChain generate formats failed, falling back to heuristic: {e}")
+            pass
+
     sentences = simple_sentence_split(paragraph) or [paragraph]
+
 
     all_out = {
         "MCQs": [],
@@ -962,5 +1055,567 @@ def api_export():
         db.close()
 
 
+# --- RAG & Agent APIs ---
+
+@app.route("/api/llm/status", methods=["GET"])
+def api_llm_status():
+    """Returns safe multi-provider LLM configuration and fallback runtime status."""
+    if not USE_LANGCHAIN:
+        return jsonify({"use_langchain": False, "configured_provider": "heuristic"})
+    status = get_provider_status()
+    status["use_langchain"] = True
+    return jsonify(status)
+
+
+@app.route("/api/analyze/structured", methods=["POST"])
+def api_analyze_structured():
+    """Analyzes a single question and returns a Pydantic-validated structured JSON payload."""
+    if not USE_LANGCHAIN:
+        return jsonify({"error": "LangChain is disabled. Set USE_LANGCHAIN=true to use structured analysis."}), 400
+    data = request.get_json(silent=True) or {}
+    question = (data.get("question") or "").strip()
+    provider = data.get("provider")
+    if not question:
+        return jsonify({"error": "Provide 'question' in JSON"}), 400
+    try:
+        result = langchain_analyzer.analyze_question_structured(question, provider=provider)
+        return jsonify(result)
+    except LLMProviderError as exc:
+        return (
+            jsonify(
+                {
+                    "error": sanitize_secret_text(str(exc)),
+                    "error_type": getattr(exc, "error_type", "provider_error"),
+                    "provider": getattr(exc, "provider", None),
+                }
+            ),
+            _provider_error_status_code(exc),
+        )
+    except Exception as exc:
+        return jsonify({"error": sanitize_secret_text(f"Structured analysis failed: {exc}")}), 500
+
+
+@app.route("/api/rag/upload", methods=["POST"])
+def api_rag_upload():
+    """Endpoint to upload a file (PDF/Image/Text) and index it into the vector store."""
+    if not USE_LANGCHAIN:
+        return jsonify({"error": "LangChain is disabled. Set USE_LANGCHAIN=true to use RAG."}), 400
+        
+    f = request.files.get("file")
+    if not f:
+        return jsonify({"error": "No file provided. Use form field 'file'."}), 400
+
+    filename = (f.filename or "uploaded_document").lower()
+    try:
+        if filename.endswith(".pdf"):
+            text = _extract_text_from_pdf(f.stream)
+        elif filename.endswith(".docx"):
+            text = _extract_text_from_docx(f.stream)
+        elif filename.endswith((".png", ".jpg", ".jpeg", ".bmp", ".tiff")):
+            text = _extract_text_from_image(f.stream)
+        else:
+            text = f.read().decode("utf-8", errors="ignore")
+            
+        res = langchain_analyzer.index_document_text(text, filename)
+        return jsonify(res)
+    except Exception as e:
+        return jsonify({"error": f"Failed to index file: {e}"}), 500
+
+
+@app.route("/api/rag/generate", methods=["POST"])
+def api_rag_generate():
+    """Endpoint to generate questions strictly from the indexed vector store chunks."""
+    if not USE_LANGCHAIN:
+        return jsonify({"error": "LangChain is disabled. Set USE_LANGCHAIN=true to use RAG."}), 400
+        
+    data = request.get_json(silent=True) or {}
+    query = data.get("query", "").strip()
+    count = int(data.get("count", 5))
+    
+    if not query:
+        return jsonify({"error": "Provide 'query' in JSON"}), 400
+        
+    try:
+        res = langchain_analyzer.generate_questions_rag(query, count)
+        return jsonify(res)
+    except LLMProviderError as e:
+        return (
+            jsonify(
+                {
+                    "error": sanitize_secret_text(str(e)),
+                    "error_type": getattr(e, "error_type", "provider_error"),
+                    "provider": getattr(e, "provider", None),
+                }
+            ),
+            _provider_error_status_code(e),
+        )
+    except Exception as e:
+        return jsonify({"error": sanitize_secret_text(f"RAG generation failed: {e}")}), 500
+
+
+@app.route("/api/preferences/save", methods=["POST"])
+def api_save_preferences():
+    """Endpoint to save teacher preferences profile."""
+    data = request.get_json(silent=True) or {}
+    user_email = session.get("user", "default")
+    
+    db = SessionLocal()
+    try:
+        pref = db.query(TeacherPreference).filter(TeacherPreference.user_email == user_email).first()
+        if not pref:
+            pref = TeacherPreference(user_email=user_email)
+            db.add(pref)
+            
+        pref.difficulty = data.get("difficulty", "any")
+        pref.bloom = data.get("bloom", "any")
+        pref.marks_distribution = data.get("marks_distribution", "")
+        pref.question_types = ",".join(data.get("question_types", []))
+        
+        db.commit()
+        return jsonify({"status": "success", "message": "Teacher preferences saved to memory!"})
+    except Exception as e:
+        return jsonify({"error": f"Failed to save preferences: {e}"}), 500
+    finally:
+        db.close()
+
+
+@app.route("/api/preferences/load", methods=["GET"])
+def api_load_preferences():
+    """Endpoint to load teacher preferences profile."""
+    user_email = session.get("user", "default")
+    db = SessionLocal()
+    try:
+        pref = db.query(TeacherPreference).filter(TeacherPreference.user_email == user_email).first()
+        if pref:
+            return jsonify({
+                "difficulty": pref.difficulty,
+                "bloom": pref.bloom,
+                "marks_distribution": pref.marks_distribution or "",
+                "question_types": pref.question_types.split(",") if pref.question_types else []
+            })
+        return jsonify({
+            "difficulty": "any",
+            "bloom": "any",
+            "marks_distribution": "",
+            "question_types": []
+        })
+    finally:
+        db.close()
+
+
+@app.route("/api/agent/chat", methods=["POST"])
+def api_agent_chat():
+    """Agent chat endpoint that allows tool execution."""
+    if not USE_LANGCHAIN:
+        return jsonify({"error": "LangChain is disabled. Set USE_LANGCHAIN=true to use Agents."}), 400
+        
+    data = request.get_json(silent=True) or {}
+    query = data.get("query", "").strip()
+    
+    if not query:
+        return jsonify({"error": "Provide 'query' in JSON"}), 400
+        
+    db = SessionLocal()
+    try:
+        user_email = session.get("user", "default")
+        
+        # 1. Save user message to database
+        user_msg = ChatMessage(user_email=user_email, role="user", content=query)
+        db.add(user_msg)
+        db.commit()
+        
+        # 2. Call agent (which reads history from the DB internally)
+        response_text = langchain_analyzer.agent_chat(query, user_email=user_email)
+        
+        # 3. Save assistant message to database
+        assistant_msg = ChatMessage(user_email=user_email, role="assistant", content=response_text)
+        db.add(assistant_msg)
+        db.commit()
+        
+        return jsonify({"response": response_text, "provider_status": get_provider_status()})
+    except LLMProviderError as e:
+        return (
+            jsonify(
+                {
+                    "error": sanitize_secret_text(str(e)),
+                    "error_type": getattr(e, "error_type", "provider_error"),
+                    "provider": getattr(e, "provider", None),
+                }
+            ),
+            _provider_error_status_code(e),
+        )
+    except Exception as e:
+        return jsonify({"error": sanitize_secret_text(f"Agent execution failed: {e}")}), 500
+    finally:
+        db.close()
+
+
+@app.route("/api/agent/history", methods=["GET"])
+def api_agent_history():
+    """Returns chat message history for the current user."""
+    user_email = session.get("user", "default")
+    db = SessionLocal()
+    try:
+        msgs = db.query(ChatMessage).filter(ChatMessage.user_email == user_email).order_by(ChatMessage.id.asc()).all()
+        return jsonify({
+            "history": [
+                {"role": m.role, "content": m.content, "created_at": m.created_at.isoformat()}
+                for m in msgs
+            ]
+        })
+    except Exception as e:
+        return jsonify({"error": f"Failed to load history: {e}"}), 500
+    finally:
+        db.close()
+
+
+@app.route("/api/export/pdf", methods=["GET"])
+def api_export_pdf():
+    """Generates a printable HTML assessment question paper view."""
+    draft_id = request.args.get("draft_id")
+    db = SessionLocal()
+    questions = []
+    subject = "General Assessment"
+    topic = "Structured Test"
+    
+    try:
+        if draft_id:
+            rec = db.query(AgentStateRecord).filter(AgentStateRecord.id == draft_id).first()
+            if rec:
+                state = json.loads(rec.state_data)
+                questions = state.get("questions", [])
+                subject = state.get("subject", "General Assessment")
+                topic = state.get("topic", "Structured Test")
+        
+        if not questions:
+            # Fall back to latest approved generated records
+            recent_rows = db.query(GenerationRecord).order_by(GenerationRecord.created_at.desc()).limit(15).all()
+            if recent_rows:
+                # Find the group of questions generated together (created within seconds of each other)
+                ref_time = recent_rows[0].created_at
+                questions = [
+                    {
+                        "text": r.text,
+                        "difficulty": r.difficulty,
+                        "bloom": r.bloom,
+                        "marks": 5, # default
+                        "estimated_time": 5
+                    }
+                    for r in recent_rows
+                    if abs((r.created_at - ref_time).total_seconds()) < 20
+                ]
+                # Reverse to keep original order
+                questions.reverse()
+                subject = "Generated Assessment"
+                topic = "Questions Paper"
+
+        if not questions:
+            return "<html><body><h1>No generated questions found to export.</h1></body></html>", 404
+
+        # Render clean, professional printable HTML
+        q_html = ""
+        for i, q in enumerate(questions):
+            q_html += f"""
+            <div class="question">
+                <div class="question-text"><strong>Q{i+1}.</strong> {q.get('text')}</div>
+                <div class="question-meta">
+                    [Marks: {q.get('marks', 5)} | Difficulty: {q.get('difficulty', 'Medium')} | Cognitive Level: {q.get('bloom', 'Recall')} | CO/PO: {q.get('co_mapping', 'CO1')}/{q.get('po_mapping', 'PO1')} | Readability: {q.get('readability_score', 'N/A')}]
+                </div>
+                {f'<div class="hint"><strong>Solution/Explanation Hint:</strong> <div class="hint-content" style="white-space: pre-wrap;">{q.get("explanation")}</div></div>' if q.get("explanation") else ''}
+            </div>
+            """
+
+        html_content = f"""<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>Question Paper - {subject}</title>
+    <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+    <style>
+        body {{
+            font-family: 'Georgia', 'Times New Roman', Times, serif;
+            padding: 50px;
+            max-width: 900px;
+            margin: 0 auto;
+            color: #111;
+            line-height: 1.6;
+        }}
+        .no-print {{
+            background: #f3f4f6;
+            border: 1px solid #e5e7eb;
+            padding: 12px 20px;
+            margin-bottom: 30px;
+            border-radius: 8px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            font-family: sans-serif;
+            font-size: 14px;
+        }}
+        .print-btn {{
+            background: #4f46e5;
+            color: white;
+            border: none;
+            padding: 8px 16px;
+            border-radius: 6px;
+            font-weight: 600;
+            cursor: pointer;
+            transition: background 0.2s;
+        }}
+        .print-btn:hover {{
+            background: #4338ca;
+        }}
+        .header {{
+            text-align: center;
+            border-bottom: 2px solid #000;
+            padding-bottom: 12px;
+            margin-bottom: 25px;
+        }}
+        .header h1 {{
+            margin: 0 0 5px 0;
+            font-size: 24px;
+            font-weight: bold;
+            text-transform: uppercase;
+            letter-spacing: 1px;
+        }}
+        .header p {{
+            margin: 3px 0;
+            font-size: 13px;
+            font-style: italic;
+            color: #333;
+        }}
+        .meta-table {{
+            width: 100%;
+            border-collapse: collapse;
+            margin-bottom: 25px;
+            font-size: 14px;
+            border-bottom: 1px solid #000;
+        }}
+        .meta-table td {{
+            padding: 8px 0;
+        }}
+        .instructions {{
+            font-size: 13px;
+            font-style: italic;
+            margin-bottom: 30px;
+            border-bottom: 1px solid #ccc;
+            padding-bottom: 10px;
+        }}
+        .question {{
+            margin-bottom: 30px;
+            page-break-inside: avoid;
+        }}
+        .question-text {{
+            font-size: 15px;
+            font-weight: 600;
+            margin-bottom: 4px;
+            text-align: justify;
+        }}
+        .question-meta {{
+            font-size: 11px;
+            color: #555;
+            margin-left: 24px;
+            margin-bottom: 8px;
+            font-family: sans-serif;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+        }}
+        .hint {{
+            font-size: 13px;
+            color: #222;
+            margin-left: 24px;
+            background: #fdfdfd;
+            border: 1px solid #e2e8f0;
+            border-left: 4px solid #6366f1;
+            padding: 12px 18px;
+            border-radius: 4px;
+            margin-top: 6px;
+        }}
+        .hint pre {{
+            background: #f1f5f9;
+            padding: 10px;
+            border-radius: 4px;
+            overflow-x: auto;
+            font-family: ui-monospace, Consolas, monospace;
+            font-size: 12px;
+            margin-top: 6px;
+        }}
+        .hint code {{
+            font-family: ui-monospace, Consolas, monospace;
+            font-size: 12px;
+            background: #f1f5f9;
+            padding: 2px 4px;
+            border-radius: 3px;
+        }}
+        @media print {{
+            .no-print {{
+                display: none;
+            }}
+            body {{
+                padding: 0;
+                max-width: 100%;
+            }}
+        }}
+    </style>
+</head>
+<body>
+    <div class="no-print">
+        <span>📄 Professional Print Layout: Use <strong>Save as PDF</strong> in print options.</span>
+        <button onclick="window.print()" class="print-btn">Print / Save as PDF</button>
+    </div>
+    
+    <div class="header">
+        <h1>{subject.upper()} ASSESSMENT</h1>
+        <p>Topic: {topic} | Generated via AI Agentic QA System</p>
+    </div>
+    
+    <table class="meta-table">
+        <tr>
+            <td style="width: 50%;"><strong>Course:</strong> Assessment Suite</td>
+            <td style="text-align: right; width: 50%;"><strong>Max Marks:</strong> {sum(q.get('marks', 5) for q in questions)}</td>
+        </tr>
+        <tr>
+            <td><strong>Time Allowed:</strong> {sum(q.get('estimated_time', 10) for q in questions)} mins</td>
+            <td style="text-align: right;"><strong>Date:</strong> {datetime.now().strftime('%d-%m-%Y')}</td>
+        </tr>
+    </table>
+
+    <div class="instructions">
+        <strong>Instructions:</strong> Answer all questions. Write your answers clearly. Under each question, solutions and outcome mappings are provided for reference.
+    </div>
+    
+    <div class="questions-list">
+        {q_html}
+    </div>
+
+    <script>
+    document.querySelectorAll('.hint-content').forEach(el => {{
+    const raw = el.textContent || el.innerText;
+    if (window.marked && window.marked.parse) {{
+        el.innerHTML = window.marked.parse(raw);
+    }}
+}});
+</script>
+</body>
+</html>
+"""
+        return html_content
+    except Exception as e:
+        return f"<html><body><h1>Export failed</h1><p>{e}</p></body></html>", 500
+    finally:
+        db.close()
+
+
+@app.route("/api/agent/approve", methods=["POST"])
+def api_agent_approve():
+    """Approve a draft question paper generated by the agents."""
+    if not USE_LANGCHAIN:
+        return jsonify({"error": "LangChain is disabled."}), 400
+        
+    data = request.get_json(silent=True) or {}
+    draft_id = data.get("draft_id")
+    if not draft_id:
+        return jsonify({"error": "Provide 'draft_id'."}), 400
+        
+    db = SessionLocal()
+    try:
+        rec = db.query(AgentStateRecord).filter(AgentStateRecord.id == draft_id).first()
+        if not rec:
+            return jsonify({"error": "Draft not found."}), 404
+            
+        state = json.loads(rec.state_data)
+        state["approved"] = "approved"
+        
+        # Resume LangGraph run (which will route to export)
+        from langchain_analyzer import app_graph
+        res = app_graph.invoke(state)
+        
+        # Save generated questions to history database
+        for q in res.get("questions", []):
+            gen_rec = GenerationRecord(
+                paragraph=res.get("raw_text", "Chat generation"),
+                text=q.get("text"),
+                difficulty=q.get("difficulty", "Medium"),
+                bloom=q.get("bloom", "Recall")
+            )
+            db.add(gen_rec)
+        db.commit()
+        
+        # Save finalized state back
+        rec.state_data = json.dumps(res)
+        db.commit()
+        
+        return jsonify({
+            "status": "success",
+            "message": "Question paper approved and saved to database!",
+            "summary": res.get("export_results", {}).get("summary_markdown", "")
+        })
+    except Exception as e:
+        return jsonify({"error": f"Failed to approve: {e}"}), 500
+    finally:
+        db.close()
+
+
+@app.route("/api/agent/reject", methods=["POST"])
+def api_agent_reject():
+    """Reject a draft question paper with feedback and trigger regeneration."""
+    if not USE_LANGCHAIN:
+        return jsonify({"error": "LangChain is disabled."}), 400
+        
+    data = request.get_json(silent=True) or {}
+    draft_id = data.get("draft_id")
+    feedback = data.get("feedback", "Regenerate questions with more variety.")
+    if not draft_id:
+        return jsonify({"error": "Provide 'draft_id'."}), 400
+        
+    db = SessionLocal()
+    try:
+        rec = db.query(AgentStateRecord).filter(AgentStateRecord.id == draft_id).first()
+        if not rec:
+            return jsonify({"error": "Draft not found."}), 404
+            
+        state = json.loads(rec.state_data)
+        # Update state for rejection & regeneration
+        state["approved"] = "rejected"
+        state["user_feedback"] = feedback
+        state["questions"] = [] # Clear for regeneration
+        
+        # Run graph again
+        from langchain_analyzer import app_graph
+        res = app_graph.invoke(state)
+        
+        # Generate new draft state ID
+        import uuid
+        new_draft_id = f"draft_{uuid.uuid4().hex[:8]}"
+        new_rec = AgentStateRecord(
+            id=new_draft_id,
+            state_data=json.dumps(res)
+        )
+        db.add(new_rec)
+        db.commit()
+        
+        # Format list for chat response display
+        questions = res.get("questions", [])
+        q_list = []
+        for i, q in enumerate(questions):
+            q_list.append(f"{i+1}. {q['text']} [{q.get('difficulty')} • {q.get('bloom')} • Marks: {q.get('marks', 5)}]")
+            
+        val_feedback = res.get("validation_result", {}).get("feedback", "")
+        
+        response_text = f"### Regenerated Draft Question Paper\nFeedback applied: *{feedback}*\n\n" + "\n".join(q_list) + f"\n\n**Validation feedback**: {val_feedback}\n\n[DRAFT_STATE:{new_draft_id}]"
+        
+        return jsonify({
+            "status": "success",
+            "response": response_text
+        })
+    except Exception as e:
+        return jsonify({"error": f"Failed to regenerate: {e}"}), 500
+    finally:
+        db.close()
+
+
 if __name__ == "__main__":
+    # Start the Flask app
     app.run(debug=True, host="0.0.0.0", port=5000)
+
+

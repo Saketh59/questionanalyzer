@@ -105,3 +105,54 @@
 ::-webkit-scrollbar-track { background: rgba(255,255,255,0.1); }
 ::-webkit-scrollbar-thumb { background: linear-gradient(135deg, #6366f1, #8b5cf6, #06b6d4); border-radius: 4px; }
 ::-webkit-scrollbar-thumb:hover { background: linear-gradient(135deg, #4f46e5, #7c3aed, #0891b2); }
+
+/* Markdown styling inside AI agent chat bubbles */
+.markdown-body ul {
+  list-style-type: disc !important;
+  margin-left: 20px !important;
+  margin-bottom: 12px !important;
+  padding-left: 5px !important;
+}
+.markdown-body ol {
+  list-style-type: decimal !important;
+  margin-left: 20px !important;
+  margin-bottom: 12px !important;
+  padding-left: 5px !important;
+}
+.markdown-body li {
+  margin-bottom: 4px !important;
+}
+.markdown-body h1, .markdown-body h2, .markdown-body h3 {
+  color: #a5b4fc !important;
+  font-weight: bold !important;
+  margin-top: 14px !important;
+  margin-bottom: 8px !important;
+}
+.markdown-body h1 { font-size: 1.25rem !important; }
+.markdown-body h2 { font-size: 1.1rem !important; }
+.markdown-body h3 { font-size: 1rem !important; }
+.markdown-body p {
+  margin-bottom: 12px !important;
+}
+.markdown-body p:last-child {
+  margin-bottom: 0 !important;
+}
+.markdown-body code {
+  background: rgba(255, 255, 255, 0.15) !important;
+  padding: 2px 5px !important;
+  border-radius: 4px !important;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace !important;
+  font-size: 0.85em !important;
+}
+.markdown-body pre {
+  background: rgba(0, 0, 0, 0.4) !important;
+  padding: 10px !important;
+  border-radius: 8px !important;
+  overflow-x: auto !important;
+  margin-bottom: 12px !important;
+}
+.markdown-body pre code {
+  background: transparent !important;
+  padding: 0 !important;
+  font-size: 0.9em !important;
+}
